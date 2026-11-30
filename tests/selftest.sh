@@ -479,4 +479,26 @@ assert all(v["label"] != "verified" for v in cs.values()), ("simple-mode sources
 assert (z / "o2" / "sources" / "jira--krishna-run.json").exists(), "product names that are also given names are fine"
 print("selftest: 0.5.2 salt, labels, comments, Notion rows, UTF-16, bulk dates, empty and simple OK")
 PYC2
+# 0.5.3: byte-identical dumps get the same content signature (also .sql against .sql.gz); a product slug label passes;
+# an ascii console never crashes a run; a cloud-only file is recognised by its Windows attributes
+CS="$WORK/cs"; mkdir -p "$CS/a" "$CS/b" "$CS/c"
+cp "$FX/pg.sql" "$CS/a/dump.sql"; cp "$FX/pg.sql" "$CS/b/copy.sql"; gzip -c "$FX/pg.sql" > "$CS/c/dump.sql.gz"
+for x in a b c; do PYTHONIOENCODING=ascii "$PY" "$M" sql "$CS/$x" --out "$CS/o-$x" --label zara-fashion-game >/dev/null 2>&1 || { echo "FAIL - sql run $x"; exit 1; }; done
+PYTHONIOENCODING=ascii "$PY" "$M" report --out "$CS/o-a" >/dev/null 2>&1 || { echo "FAIL - report on an ascii console"; exit 1; }
+"$PY" - "$CS" "$M" <<'PYC3'
+import json, sys, pathlib, importlib.util, types
+c = pathlib.Path(sys.argv[1])
+sig = lambda x: json.loads((c / f"o-{x}" / "sources" / "sql--zara-fashion-game.json").read_text(encoding="utf-8"))
+def find(d):
+    for s_ in d.get("sources", [d]):
+        if s_.get("source") == "sql":
+            return s_["fingerprints"]["content_signatures"]
+a, b, g = find(sig("a")), find(sig("b")), find(sig("c"))
+assert a and a == b == g, (a, b, g)
+spec = importlib.util.spec_from_file_location("md", sys.argv[2]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+st = types.SimpleNamespace(st_file_attributes=0x00400000, st_size=10, st_blocks=8)
+assert m.is_cloud_only(st)
+assert not m.is_cloud_only(types.SimpleNamespace(st_file_attributes=0, st_size=10, st_blocks=8))
+print("selftest: 0.5.3 dump content signatures, product slug labels, ascii console, cloud-only attributes OK")
+PYC3
 echo "selftest: passed"

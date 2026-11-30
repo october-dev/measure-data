@@ -101,3 +101,5 @@ Always run full mode unless the user explicitly asks for a quick look. Do not ch
 - Read-only. Never modify, move or upload the user's data.
 - Never paste message text, titles, names or ids into the chat or the report, even when asked to "show an example". Offer counts instead.
 - If a source cannot be read, report it as unreadable with the reason, never as zero.
+
+- **0.5.3:** each SQL dump records a `content_signature` (a hash of its text, the same for a `.sql` and its `.sql.gz`), so master-valuate counts byte-identical copies once; cloud-only placeholders (Windows RECALL/OFFLINE attributes, files with no blocks on disk) are never read, so nothing is downloaded; console output never crashes on a Windows code page.

@@ -67,7 +67,7 @@ import names  # noqa: E402
 import zlib  # noqa: E402
 
 TOOL = "measure-data"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
@@ -1152,6 +1152,9 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
     dumps = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file() and p.name.lower().endswith((".sql", ".sql.gz")))
     total_size = read_size = 0
     for d in dumps:
+        if is_cloud_only(d.stat()):  # reading it would download it: counted as cloud-only, not read
+            log("sql: a dump is a cloud-only placeholder (OneDrive, iCloud, Dropbox, Drive); make it available offline to count it")
+            continue
         unit = d.name + ":" + str(d.stat().st_size)
         size = d.stat().st_size
         total_size += size
@@ -1167,6 +1170,7 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
         stream = gzip.GzipFile(fileobj=raw) if d.name.lower().endswith(".gz") else raw
         f = io.TextIOWrapper(stream, encoding=sql_encoding(d), errors="replace")
         insert_tb = None  # an INSERT whose tuples continue on the following lines
+        content_h = hashlib.sha256()  # the dump's decoded text: byte-identical copies (also .sql vs .sql.gz) match
         t0 = time.time()
         lines_iter = enumerate(f)
         while True:
@@ -1180,6 +1184,7 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
                 break
             if OPTS.simple and n % 1000 == 0 and raw.tell() > OPTS.sample_bytes:
                 break
+            content_h.update(line.encode("utf-8", "replace"))
             if copy_table is not None:
                 if line.startswith("\\."):
                     copy_table = None
@@ -1250,7 +1255,8 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
         tk = lambda k, n: link_hash("table", k, OPTS.link_salt)[:n]  # noqa: E731  (salted with --link-salt)
         sig = sorted(f"{tk(k, 10)}:{tb['cols']}" for k, tb in tables.items())
         top = sorted(tables.values(), key=lambda tb: -tb["rows"])[:25]
-        extra = {"schema_signature": h("|".join(sig), 24), "table_keys": sorted(tk(k, 12) for k in tables),
+        extra = {"schema_signature": h("|".join(sig), 24), "content_signature": content_h.hexdigest()[:32],
+                 "table_keys": sorted(tk(k, 12) for k in tables),
                  "row_vector": sorted([tk(k, 12), tb["rows"]] for k, tb in tables.items()), "bytes_read": read,
                  "top_tables": [{"rank": i + 1, "category": tb["category"], "rows": tb["rows"], "columns": tb["cols"],
                                  "dated_rows": tb["dated"], "first_year": tb["y0"], "last_year": tb["y1"]}
@@ -1260,10 +1266,12 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
     out = acc.summary("rows")
     out["text"] = {"characters": acc.c["long_text_chars"], "token_estimate": acc.c["long_text_chars"] // 4,
                    "note": "long text = string values of 100+ characters"}
-    out["dumps"] = [{"schema_signature": e["schema_signature"], "tables": len(e["table_keys"]),
+    out["dumps"] = [{"schema_signature": e["schema_signature"], "content_signature": e.get("content_signature"),
+                     "tables": len(e["table_keys"]),
                      "rows": sum(r for _, r in e["row_vector"]), "top_tables": e["top_tables"]} for e in extras]
     out["fingerprints"]["table_keys"] = sorted({k for e in extras for k in e["table_keys"]})
     out["fingerprints"]["schema_signatures"] = sorted({e["schema_signature"] for e in extras})
+    out["fingerprints"]["content_signatures"] = sorted({e["content_signature"] for e in extras if e.get("content_signature")})
     out["note"] = "A row's date is the first date-like value in it, so dates are year-granular approximations."
     if acc.c["truncated_dumps"]:
         out["partial_reason"] = (f"{acc.c['truncated_dumps']} dump file(s) ended early (truncated or damaged): "
@@ -1355,10 +1363,20 @@ def _quick_fp(p: Path, size: int) -> str | None:
         return None
 
 
+def is_cloud_only(st) -> bool:
+    """A cloud-only file (OneDrive, iCloud, Dropbox, Drive): Windows marks it with RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN or
+    OFFLINE; macOS and Linux show a size but no blocks on disk. st_blocks does not exist on Windows."""
+    flags = getattr(st, "st_file_attributes", 0) or 0
+    if flags & (0x00400000 | 0x00040000 | 0x00001000):
+        return True
+    blocks = getattr(st, "st_blocks", None)
+    return blocks is not None and st.st_size > 0 and blocks == 0
+
+
 def _first_line(p: Path) -> str | None:
     """The header line of a CSV, read in memory to recognise string tables. Never stored."""
     st = p.stat()
-    if st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+    if is_cloud_only(st):
         return None  # a cloud placeholder: reading it would download it
     with p.open("rb") as f:
         return f.read(4096).split(b"\n", 1)[0].decode("utf-8-sig", "replace")
@@ -1951,6 +1969,11 @@ def privacy_scan(doc) -> list:
 
 
 def main(argv=None) -> int:
+    for _stream in (sys.stdout, sys.stderr):  # a Windows console in cp1252 must never crash a run on a character
+        try:
+            _stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Count company data exports locally. Counts only.")
     ap.add_argument("source", choices=sorted(SOURCES) + ["report", "status"])
     ap.add_argument("path", nargs="?", type=Path)
