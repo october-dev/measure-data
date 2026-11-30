@@ -114,3 +114,9 @@ for sub in ("Build/Logs", "Crashes", "Profiling", "QA", "Audio/ZqWwise", "Loc", 
                              "abc3,Fix save,closed,Bug,2024-05-01\n")
 (root / "gh.csv").write_text("id,title,state,type,created_at,closed_at\n"
                              "17,Crash,closed,bug,2021-01-01,2021-01-02\n18,Idea,open,,2021-02-01,\n")
+
+# Spread modification times (as real work folders have) so the bulk-copy check doesn't fire on these fixtures.
+import os as _os
+for _i, _p in enumerate(sorted(x for x in root.rglob("*") if x.is_file())):
+    _t = 1_600_000_000 + _i * 86_400 * 3
+    _os.utime(_p, (_t, _t))

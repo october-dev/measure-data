@@ -67,7 +67,7 @@ import names  # noqa: E402
 import zlib  # noqa: E402
 
 TOOL = "measure-data"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
@@ -556,6 +556,12 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
     for f, size in chosen:
         by_root.setdefault(f.split("/")[0] if "/" in f else "_top", []).append((f, size))
     seen = set()  # page ids counted in this run: the same page in two overlapping exports (or as an API object) counts once
+    # A database exports as "Name <id>.csv" (and often "Name <id>_all.csv" with the same rows), plus one Markdown page
+    # per row in the folder "Name <id>/". Rows are counted once, from one CSV; the row pages are not counted as pages.
+    csvs = {f for f, _ in listing if f.lower().endswith(".csv")}
+    skip_csv = {f[:-8] + ".csv" for f in csvs if f.lower().endswith("_all.csv")} & csvs
+    db_dirs = {(f[:-8] if f.lower().endswith("_all.csv") else f[:-4]) + "/" for f in csvs}
+    is_row_page = lambda f: any(f.startswith(d) and "/" not in f[len(d):] for d in db_dirs)  # noqa: E731
     for root, items in sorted(by_root.items()):
         if ck.has(root):
             seen.update(ck.done[h(root)]["extra"].get("page_ids", []))
@@ -572,6 +578,12 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
                     continue
                 seen.add(pid)
                 ids.append(pid)
+            if low.endswith(".csv") and f in skip_csv:
+                acc.c["duplicate_database_csvs"] += 1
+                continue
+            if low.endswith((".md", ".html")) and is_row_page(f):
+                acc.c["database_row_pages"] += 1  # the row is counted from its database CSV
+                continue
             if low.endswith((".md", ".html")):
                 text = t.open(f).read().decode("utf-8", "replace")
                 body = re.sub(r"<[^>]+>", " ", text) if low.endswith(".html") else text
@@ -582,7 +594,7 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
             elif low.endswith(".csv"):
                 acc.c["databases"] += 1
                 with t.open(f) as raw:
-                    rdr = csv.DictReader(io.TextIOWrapper(raw, "utf-8-sig", errors="replace"))
+                    rdr = csv.DictReader(open_csv_text(raw))
                     cols = rdr.fieldnames or []
                     ccol = next((c for c in cols if c.lower() in ("created", "created time", "date created")), None)
                     pcol = next((c for c in cols if c.lower() in ("created by", "owner", "assignee")), None)
@@ -641,7 +653,11 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
     out = acc.summary(primary)
     out["counts"]["pages_and_rows"] = acc.c["pages"] + acc.c["database_rows"]
     out["dedupe"] = {"duplicates_skipped": acc.c.get("duplicate_pages", 0) + acc.c.get("duplicate_objects", 0),
-                     "method": "Notion's 32-character page id (in export file names and API objects) is counted once"}
+                     "database_row_pages_not_counted_as_pages": acc.c.get("database_row_pages", 0),
+                     "duplicate_database_csvs_skipped": acc.c.get("duplicate_database_csvs", 0),
+                     "method": "Notion's 32-character page id (in export file names and API objects) is counted once; a "
+                               "database's rows are counted once from its CSV (the _all.csv copy and the per-row pages are "
+                               "not counted again)"}
     out["counts"]["top_level_roots"] = len({f.split("/")[0] for f, _ in listing if "/" in f})
     out["counts"]["export_bytes"] = sum(s for _, s in listing)
     out["note"] = ("Notion's Markdown/CSV export drops most timestamps; dates come from 'Created' properties "
@@ -740,6 +756,7 @@ def ticket_row(acc: Acc, created, updated, closed, person, parent, typ, key, com
     t = (typ or "").strip().lower()
     if t:
         acc.c["type_" + (t.replace(" ", "_") if t in KNOWN_TYPES else "other")] += 1
+    comments = has_comments(comments)
     if comments:
         acc.c["tickets_with_comments"] += 1
     if len((description or "").strip()) >= 20 or comments:
@@ -758,7 +775,13 @@ def merge_traces(traces: list) -> dict:
             keys[t].update(tr["keys"][t])
         unlinkable += tr.get("unlinkable", 0)
     capped = any(len(v) > TRACE_CAP for v in keys.values())
+    linkable = OPTS.salt_kind == "studio"
     return {"label": "estimated" if OPTS.simple else "verified",
+            "bug_fix_links": None if linkable else "unknown (no shared link salt)",
+            "bug_fix_links_label": "not_computed_here" if linkable else "unknown",
+            "bug_fix_links_note": ("bug -> fix links are counted by measure-studio against measure-code's ticket keys"
+                                   if linkable else "keys were hashed with a salt kept in this output folder only, so they "
+                                   "can't be matched to commits; re-run with the studio's --link-salt to count bug -> fix links"),
             "method": "ticket type and resolution from the export's type, status and resolved-date columns; keys of "
                       "resolved tickets hashed one-way (link_hash) so they can be matched to commit messages"
                       + ("; simple mode reads a sample, so the sets are partial" if OPTS.simple else ""),
@@ -785,7 +808,7 @@ def src_tickets(path: Path, ck: Checkpoint, cutoff) -> dict:
         try:
             if low.endswith(".csv"):
                 with t.open(f) as raw:
-                    rdr = csv.reader(io.TextIOWrapper(raw, "utf-8-sig", errors="replace"))
+                    rdr = csv.reader(open_csv_text(raw))
                     header = next(rdr, [])
                     idx = {k: [i for i, c in enumerate(header) if c.lower().strip() in v] for k, v in TICKET_COLS.items()}
                     desc = [i for i, c in enumerate(header) if c.lower().strip() == "description"]
@@ -824,7 +847,7 @@ def src_tickets(path: Path, ck: Checkpoint, cutoff) -> dict:
                     g = lambda tag: (re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", item, re.S) or [None, None])[1]  # noqa: E731
                     desc = re.sub(r"<[^>]+>|&\w+;", " ", g("description") or "")
                     ticket_row(acc, g("created"), g("updated"), g("resolved"), g("reporter"), g("parent"),
-                               g("type"), g("key"), "<comment" in item, desc, (g("summary") or "") + " " + desc,
+                               g("type"), g("key"), bool(re.search(r"<comment[\s>]", item)), desc, (g("summary") or "") + " " + desc,
                                g("status"), tr)
         except (ValueError, OSError, UnicodeDecodeError, csv.Error):
             acc.c["unreadable_files"] += 1
@@ -1015,6 +1038,48 @@ def _sql_row(acc: Acc, tb: dict, year) -> None:
     s, e = f"{year}-01-01", f"{year}-12-31"
     acc.first = s if acc.first is None or s < acc.first else acc.first
     acc.last = e if acc.last is None or e > acc.last else acc.last
+
+
+def text_encoding(head: bytes) -> str:
+    """utf-16 (a BOM, or every other byte zero) and utf-8 with or without a BOM."""
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if len(head) >= 8 and head[1::2].count(0) > len(head) // 4:
+        return "utf-16-le"
+    if len(head) >= 8 and head[0::2].count(0) > len(head) // 4:
+        return "utf-16-be"
+    return "utf-8-sig"
+
+
+def open_csv_text(raw):
+    """A text stream over a CSV member in its own encoding (Excel and some tools save CSVs as UTF-16)."""
+    data = raw.read()
+    return io.StringIO(data.decode(text_encoding(data[:4096]), errors="replace"), newline="")
+
+
+def has_comments(v) -> bool:
+    """A comment field that really holds comments: a count above 0, a non-empty list, Jira's {comments: [...], total: n}
+    or non-empty text. Empty values such as "0", "[]", {} or {"total": 0} are not comments."""
+    if v is None or isinstance(v, bool):
+        return bool(v)
+    if isinstance(v, (int, float)):
+        return v > 0
+    if isinstance(v, list):
+        return any(has_comments(x) if not isinstance(x, (dict, str)) else bool(x) for x in v)
+    if isinstance(v, dict):
+        if "total" in v and isinstance(v.get("total"), (int, float)):
+            return v["total"] > 0
+        if "comments" in v:
+            return has_comments(v["comments"])
+        return bool(v)
+    t = str(v).strip().lower()
+    if t in ("", "0", "[]", "{}", "none", "null", "n/a", "-"):
+        return False
+    if t.isdigit():
+        return int(t) > 0
+    return True
 
 
 def sql_encoding(p: Path) -> str:
@@ -1321,6 +1386,7 @@ def src_files(path: Path, ck: Checkpoint, cutoff) -> dict:
             continue
         acc = Acc(cutoff)
         seen = set()
+        minutes = Counter()
         studio = studio_signals.StudioCounter()
         walker = [(str(top.parent), [], [top.name])] if top.is_file() else os.walk(top)
         for root, dirs, files in walker:
@@ -1338,7 +1404,11 @@ def src_files(path: Path, ck: Checkpoint, cutoff) -> dict:
                 if not p.is_file() or name.startswith("."):
                     continue
                 fam = family(name)
-                acc.item(dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc), kind="files")
+                if st.st_mtime <= 86400:  # epoch-0 style times are unset, not 1970
+                    acc.item(None, kind="files")
+                else:
+                    acc.item(dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc), kind="files")
+                    minutes[int(st.st_mtime // 60)] += 1
                 acc.c["bytes"] += st.st_size
                 acc.c["files_" + fam] += 1
                 acc.c["bytes_" + fam] += st.st_size
@@ -1364,9 +1434,23 @@ def src_files(path: Path, ck: Checkpoint, cutoff) -> dict:
                         acc.c["duplicate_files"] += 1
                         acc.c["duplicate_bytes"] += st.st_size
                     seen.add(fp)
-        ck.save(unit, acc, {"studio": studio.result()})
+        ck.save(unit, acc, {"studio": studio.result(), "minutes": {str(k): v for k, v in minutes.items()}})
     acc, extras = ck.merged(cutoff)
     out = acc.summary("files")
+    allm = Counter()
+    for e in extras:
+        for k, v in (e.get("minutes") or {}).items():
+            allm[k] += v
+    dated = sum(allm.values())
+    big = max(10, int(0.01 * dated))
+    bursts = sum(c for c in allm.values() if c >= big)
+    bulk = bool(dated >= 10 and bursts / dated >= 0.5)
+    out["dates"] = {"bulk_copy_suspected": bulk, "files_in_minute_bursts_share": round(bursts / dated, 3) if dated else None}
+    if bulk:  # the times describe the copy, not the work: the cutoff shares are unknown, never 0
+        for k in ("pre_cutoff", "pre_cutoff_share", "pre_chatgpt", "pre_chatgpt_share"):
+            out[k] = None
+        out["dates"]["note"] = ("modification times look reset by a bulk copy (most files fall in a few minutes), so the "
+                                "dates describe the copy; the cutoff shares are unknown")
     out["studio_files"] = sum_nested([e["studio"] for e in extras if e.get("studio")]) or studio_signals.StudioCounter().result()
     fams = {k[6:]: v for k, v in acc.c.items() if k.startswith("files_")}
     out["by_family"] = {f: {"files": n, "bytes": acc.c.get("bytes_" + f, 0)} for f, n in sorted(fams.items(), key=lambda kv: -kv[1])}
@@ -1462,7 +1546,7 @@ def lab(label: str, method: str | None = None, scope: str | None = None) -> dict
 def source_labels(doc: dict) -> dict:
     """Label every material number of one source (SPEC section 1). Unknown numbers are null with label unknown."""
     src = doc.get("source")
-    est = bool(doc.get("estimate"))
+    est = bool(doc.get("estimate")) or doc.get("mode") == "simple"
     sample = doc.get("sample_note") or "simple mode: a sample of the export, scaled by size"
     base = lab("estimated", sample) if est else lab("verified", scope=f"this {src} export only")
     if doc.get("partial_reason"):
@@ -1478,6 +1562,12 @@ def source_labels(doc: dict) -> dict:
     size = max([(doc.get("counts") or {}).get(k) or 0 for k in SIZE_KEYS] + [0])
     if not doc.get("primary_count") and size > 0:  # bytes were there but nothing was parsed: a parse failure, not a zero
         base = lab("unknown", f"{size:,} bytes read but no {doc.get('primary_unit') or 'records'} recognised; check the format")
+        dates = people = base
+    elif not doc.get("primary_count"):  # an empty export or folder: nothing was measured, so the count is unknown, not 0
+        base = lab("unknown", f"the export held no {doc.get('primary_unit') or 'records'}; check it is the right one")
+        dates = people = base
+    if (doc.get("dates") or {}).get("bulk_copy_suspected"):
+        dates = lab("unknown", "modification times look reset by a bulk copy")
     out = {"primary_count": base, "human_count": base if doc.get("human_count") is not None else lab("unknown"),
            "people.distinct": people if (doc.get("people") or {}).get("distinct") is not None else lab("unknown"),
            "people.peak_active_in_a_month": people if (doc.get("people") or {}).get("peak_active_in_a_month") is not None else lab("unknown"),
@@ -1611,10 +1701,18 @@ def category_status(docs: list, status: dict) -> dict:
         if d.get("studio_files"):
             for k in studio_signals.categories_found(d["studio_files"]):
                 found.setdefault(k, 1)
+        empty = not d.get("primary_count")
+        simple = d.get("mode") == "simple" or bool(d.get("estimate"))
         for k in found:
             cs[k]["sources"] += 1
             if cs[k]["status"] != "inspected":
                 cs[k].update(status="inspected", evidence="measured export" if k == key else "files found in a measured folder")
+            if not empty and not simple:
+                cs[k]["_measured_full"] = True
+            elif not empty:
+                cs[k]["_measured_simple"] = True
+            elif not cs[k].get("_measured_full"):
+                cs[k]["evidence"] = "a measured export held no records"
     for k, st in (status.get("categories") or {}).items():
         if k in cs:
             new = best(cs[k]["status"], st)
@@ -1625,8 +1723,12 @@ def category_status(docs: list, status: dict) -> dict:
                                                    "self_reported": "reported by the owner",
                                                    "confirmed_not_used": "owner confirmed it is not used"}.get(new, cs[k]["evidence"]))
     for v in cs.values():
-        # "inspected" earns verified only when this run measured it; an owner saying so stays self_reported
+        # "inspected" earns verified only when this run measured a full, non-empty export; an owner saying so stays
+        # self_reported, a simple (sampled) pass is estimated and an empty export is unknown
+        full, simple_ = v.pop("_measured_full", False), v.pop("_measured_simple", False)
         v["label"] = "self_reported" if v.pop("_owner_only", False) else STATUS_LABEL[v["status"]]
+        if v["status"] == "inspected" and v["label"] == "verified" and not full:
+            v["label"] = "estimated" if simple_ else "unknown"
         if v["label"] == "self_reported" and v["status"] == "inspected":
             v["evidence"] = "reported by the owner as inspected; not measured by this run"
     return cs

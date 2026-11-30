@@ -421,4 +421,62 @@ errs = ad.validate(p, "")[0]
 assert any("person" in e for e in errs) and any("spelled-out" in e for e in errs), errs
 print("selftest: 0.5.1 truncated dumps, cross-export dedupe, labels, owner-reported status, dream names OK")
 PYC
+
+# 0.5.2: no shared salt means bug->fix links are unknown, product names in labels, Jira empty comments, Notion
+# database rows counted once, UTF-16 CSV, bulk-copied file dates, empty sources, simple mode never verified.
+Z="$WORK/fix052"; mkdir -p "$Z/jira" "$Z/notion/Tasks 22222222222222222222222222222222" "$Z/u16" "$Z/bulk/a" "$Z/empty/e" "$Z/o"
+"$PY" - "$Z" <<'PYZ'
+import pathlib, sys, json, os
+z = pathlib.Path(sys.argv[1])
+json.dump({"issues": [
+    {"key": "QA-1", "fields": {"created": "2023-01-01", "issuetype": {"name": "Bug"}, "status": {"name": "Done"},
+                               "resolutiondate": "2023-01-02", "comment": {"comments": [], "total": 0}}},
+    {"key": "QA-2", "fields": {"created": "2023-02-01", "issuetype": {"name": "Task"}, "comment": {"comments": [{"id": "1"}], "total": 1}}}]},
+    open(z / "jira" / "issues.json", "w"))
+nd = z / "notion"
+rows = "Name,Created\nOne,2023-01-01\nTwo,2023-01-02\nThree,2023-01-03\n"
+(nd / "Tasks 22222222222222222222222222222222.csv").write_text(rows)
+(nd / "Tasks 22222222222222222222222222222222_all.csv").write_text(rows)
+for i, n in enumerate(("One", "Two", "Three")):
+    (nd / "Tasks 22222222222222222222222222222222" / f"{n} 3333333333333333333333333333333{i}.md").write_text(f"# {n}\nCreated: 2023-01-0{i+1}\n")
+(nd / "Plan 44444444444444444444444444444444.md").write_text("# Plan\nCreated: 2022-01-01\n")
+(z / "u16" / "t.csv").write_bytes("issue key,issue type,created,comments\nU-1,Bug,2022-03-01,2\nU-2,Task,2022-04-01,0\n".encode("utf-16"))
+for i in range(30):
+    (z / "bulk" / "a" / f"f{i}.txt").write_text("x" * (i + 1))
+    os.utime(z / "bulk" / "a" / f"f{i}.txt", (1_500_000_000, 1_500_000_000))  # all in one minute: a bulk copy
+PYZ
+"$PY" "$M" jira "$Z/jira" --out "$Z/o" --label j 2>/dev/null
+"$PY" "$M" notion "$Z/notion" --out "$Z/o" --label n 2>/dev/null
+"$PY" "$M" jira "$Z/u16" --out "$Z/o" --label u 2>/dev/null
+"$PY" "$M" files "$Z/bulk" --out "$Z/o" --label b 2>/dev/null
+"$PY" "$M" files "$Z/empty" --out "$Z/o" --label e 2>/dev/null
+"$PY" "$M" files "$Z/bulk" --out "$Z/os" --label bs --mode simple 2>/dev/null
+"$PY" "$M" jira "$Z/jira" --out "$Z/o2" --label krishna-run --tag project:arjun-warrior --tag engine:Unreal 2>/dev/null
+if "$PY" "$M" jira "$Z/jira" --out "$Z/o3" --tag "owner:jane roe" 2>/dev/null; then echo "person tag accepted"; exit 1; fi
+"$PY" "$M" report --out "$Z/o" --no-dream 2>/dev/null
+"$PY" "$M" report --out "$Z/os" --no-dream 2>/dev/null
+"$PY" - "$Z" <<'PYC2'
+import json, pathlib, sys
+z = pathlib.Path(sys.argv[1])
+ld = lambda o, n: json.loads((z / o / "sources" / n).read_text())
+j = ld("o", "jira--j.json")
+assert j["counts"].get("tickets_with_comments", 0) == 1, ("an empty Jira comment block is not a comment", j["counts"])
+tr = j["traceable"]
+assert tr["bug_fix_links"] == "unknown (no shared link salt)" and tr["bug_fix_links_label"] == "unknown", tr
+n = ld("o", "notion--n.json")
+assert n["counts"]["database_rows"] == 3 and n["counts"]["pages"] == 1, ("rows once, row pages not pages", n["counts"])
+assert n["dedupe"]["duplicate_database_csvs_skipped"] == 1 and n["dedupe"]["database_row_pages_not_counted_as_pages"] == 3
+u = ld("o", "jira--u.json")
+assert u["primary_count"] == 2 and u["counts"].get("tickets_with_comments", 0) == 1, ("UTF-16 CSV read", u["counts"])
+b = ld("o", "files--b.json")
+assert b["dates"]["bulk_copy_suspected"] is True and b["pre_cutoff_share"] is None and b["labels"]["pre_cutoff"]["label"] == "unknown", b["dates"]
+e = ld("o", "files--e.json")
+assert e["labels"]["primary_count"]["label"] == "unknown", ("an empty source is unknown, never 0 verified", e["labels"]["primary_count"])
+bs = ld("os", "files--bs.json")
+assert bs["labels"]["primary_count"]["label"] == "estimated", ("simple mode is never verified", bs["labels"]["primary_count"])
+cs = json.loads((z / "os" / "measure.json").read_text())["category_status"]
+assert all(v["label"] != "verified" for v in cs.values()), ("simple-mode sources never verify a category", cs)
+assert (z / "o2" / "sources" / "jira--krishna-run.json").exists(), "product names that are also given names are fine"
+print("selftest: 0.5.2 salt, labels, comments, Notion rows, UTF-16, bulk dates, empty and simple OK")
+PYC2
 echo "selftest: passed"

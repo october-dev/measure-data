@@ -2,8 +2,8 @@
   "schema": "october.measure/v1",
   "kind": "data",
   "tool": "measure-data",
-  "tool_version": "0.4.0",
-  "measured_at": "2026-11-27T22:10:36Z",
+  "tool_version": "0.5.2",
+  "measured_at": "2026-11-30T14:04:55Z",
   "cutoff": "2025-01-01",
   "cutoff_early": "2022-11-30",
   "category_status": {

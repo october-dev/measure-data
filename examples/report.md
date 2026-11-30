@@ -1,6 +1,6 @@
 # Business data measurement
 
-Produced with measure-data 0.4.0 (full mode). Counts only: no content, names, titles, paths or ids. Figures marked ~ are estimates scaled from a sample.
+Produced with measure-data 0.5.2 (full mode). Counts only: no content, names, titles, paths or ids. Figures marked ~ are estimates scaled from a sample.
 
 ## 1. Headline
 
