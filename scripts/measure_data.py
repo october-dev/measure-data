@@ -63,16 +63,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import studio_signals  # noqa: E402
+import names  # noqa: E402
+import zlib  # noqa: E402
 
 TOOL = "measure-data"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 PHONE_RX = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}(?:[\s.-]\d{2,4})?(?!\d)")
-ABS_PATH_RX = re.compile(r"(^|[\s\"'=(])(~|/(Users|home|Volumes|private|tmp|var|mnt|media|root|opt|srv|data))(/|$)|"
+ABS_PATH_RX = re.compile(r"(^|[^\w.])(~|/(Users|home|Volumes|private|tmp|var|mnt|media|root|opt|srv|data))(/|$)|"
                          r"(^|[^A-Za-z])[A-Za-z]:[\\/]|\\\\[\w.-]+\\")
 SECRET_RX = re.compile(r"AKIA[0-9A-Z]{16}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bsk-[A-Za-z0-9_-]{16,}|"
                        r"\bxox[abprs]-[\w-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY|\bAIza[0-9A-Za-z_-]{30,}|\bglpat-[\w-]{20,}")
@@ -87,6 +89,7 @@ class Opts:
     cutoff_early = dt.datetime(2022, 11, 30, tzinfo=dt.timezone.utc)
     source = ""
     link_salt = ""
+    salt_kind = None
 
 
 OPTS = Opts()
@@ -540,6 +543,7 @@ def src_discord(path: Path, ck: Checkpoint, cutoff) -> dict:
 
 
 NOTION_CREATED = re.compile(r"^(Created|Created time|Date created)\s*:\s*(.+)$", re.I | re.M)
+NOTION_ID_RX = re.compile(r"(?:^|[ _-])([0-9a-fA-F]{32})(?:\.\w+)?$")
 NOTION_EDITED = re.compile(r"^(Last edited time|Last edited|Updated)\s*:\s*(.+)$", re.I | re.M)
 
 
@@ -551,12 +555,23 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
     by_root = {}
     for f, size in chosen:
         by_root.setdefault(f.split("/")[0] if "/" in f else "_top", []).append((f, size))
+    seen = set()  # page ids counted in this run: the same page in two overlapping exports (or as an API object) counts once
     for root, items in sorted(by_root.items()):
         if ck.has(root):
+            seen.update(ck.done[h(root)]["extra"].get("page_ids", []))
             continue
         acc = Acc(cutoff)
+        ids = []
         for f, size in items:
             low = f.lower()
+            pm = NOTION_ID_RX.search(f.rsplit("/", 1)[-1]) if low.endswith((".md", ".html", ".csv")) else None
+            if pm:
+                pid = h(pm.group(1).lower(), 16)
+                if pid in seen:
+                    acc.c["duplicate_pages"] += 1
+                    continue
+                seen.add(pid)
+                ids.append(pid)
             if low.endswith((".md", ".html")):
                 text = t.open(f).read().decode("utf-8", "replace")
                 body = re.sub(r"<[^>]+>", " ", text) if low.endswith(".html") else text
@@ -578,11 +593,13 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
                 acc.c["attachments"] += 1
                 acc.exts[family(f)] += 1
                 acc.c["attachment_bytes"] += size
-        ck.save(root, acc)
+        ck.save(root, acc, {"page_ids": ids})
     for f in api_objects:  # saved API objects carry real timestamps and authors; small, never sampled
         if ck.has("api:" + f):
+            seen.update(ck.done[h("api:" + f)]["extra"].get("page_ids", []))
             continue
         acc = Acc(cutoff)
+        ids = []
         with t.open(f) as raw:
             text = raw.read().decode("utf-8", "replace")
         objs = []
@@ -607,14 +624,24 @@ def src_notion(path: Path, ck: Checkpoint, cutoff) -> dict:
                 continue
             if kind == "pages" and (o.get("parent") or {}).get("type") in ("database_id", "data_source_id"):
                 kind = "database_rows"
+            oid = str(o.get("id") or "").replace("-", "").lower()
+            if oid:
+                pid = h(oid, 16)
+                if pid in seen:
+                    acc.c["duplicate_pages" if kind in ("pages", "database_rows") else "duplicate_objects"] += 1
+                    continue
+                seen.add(pid)
+                ids.append(pid)
             who = o.get("created_by") or {}
             acc.item(to_dt(o.get("created_time")), person=who.get("id"), bot=who.get("object") == "bot" or who.get("type") == "bot",
                      key=o.get("id"), kind=kind)
-        ck.save("api:" + f, acc)
+        ck.save("api:" + f, acc, {"page_ids": ids})
     acc, _ = ck.merged(cutoff)
     primary = "pages" if acc.c["pages"] >= acc.c["database_rows"] else "database_rows"
     out = acc.summary(primary)
     out["counts"]["pages_and_rows"] = acc.c["pages"] + acc.c["database_rows"]
+    out["dedupe"] = {"duplicates_skipped": acc.c.get("duplicate_pages", 0) + acc.c.get("duplicate_objects", 0),
+                     "method": "Notion's 32-character page id (in export file names and API objects) is counted once"}
     out["counts"]["top_level_roots"] = len({f.split("/")[0] for f, _ in listing if "/" in f})
     out["counts"]["export_bytes"] = sum(s for _, s in listing)
     out["note"] = ("Notion's Markdown/CSV export drops most timestamps; dates come from 'Created' properties "
@@ -680,8 +707,18 @@ def new_trace() -> dict:
             "unlinkable": 0}
 
 
+SEEN_TICKETS = set()  # ticket keys counted in this run: the same issue in two overlapping exports counts once
+
+
 def ticket_row(acc: Acc, created, updated, closed, person, parent, typ, key, comments, description="", text="",
                status=None, trace=None):
+    if key not in (None, ""):
+        hk = h(str(key).strip().upper(), 16)
+        if hk in SEEN_TICKETS:
+            acc.c["duplicate_tickets"] += 1
+            return
+        SEEN_TICKETS.add(hk)
+        acc.__dict__.setdefault("ticket_keys", []).append(hk)
     acc.item(to_dt(created), person=person, key=key, kind="tickets", text=text or "")
     if parent:
         acc.c["subtasks"] += 1
@@ -725,7 +762,7 @@ def merge_traces(traces: list) -> dict:
             "method": "ticket type and resolution from the export's type, status and resolved-date columns; keys of "
                       "resolved tickets hashed one-way (link_hash) so they can be matched to commit messages"
                       + ("; simple mode reads a sample, so the sets are partial" if OPTS.simple else ""),
-            "key_salt_used": bool(OPTS.link_salt), "by_type": by_type,
+            "key_salt_used": OPTS.salt_kind == "studio", "key_salt": OPTS.salt_kind, "by_type": by_type,
             "resolved_key_hashes": {t: sorted(v)[:TRACE_CAP] for t, v in keys.items()},
             "resolved_without_linkable_key": unlinkable, "capped": capped}
 
@@ -733,9 +770,13 @@ def merge_traces(traces: list) -> dict:
 def src_tickets(path: Path, ck: Checkpoint, cutoff) -> dict:
     t = Tree(path)
     listing = list(t.files())
+    SEEN_TICKETS.clear()
     for f, size in listing:
         low = f.lower()
-        if not low.endswith((".csv", ".json", ".xml")) or ck.has(f):
+        if ck.has(f):
+            SEEN_TICKETS.update(ck.done[h(f)]["extra"].get("ticket_keys", []))
+            continue
+        if not low.endswith((".csv", ".json", ".xml")):
             continue
         acc = Acc(cutoff)
         acc.c["export_files"] += 1
@@ -787,11 +828,13 @@ def src_tickets(path: Path, ck: Checkpoint, cutoff) -> dict:
                                g("status"), tr)
         except (ValueError, OSError, UnicodeDecodeError, csv.Error):
             acc.c["unreadable_files"] += 1
-        ck.save(f, acc, {"trace": tr})
+        ck.save(f, acc, {"trace": tr, "ticket_keys": acc.__dict__.get("ticket_keys", [])})
     acc, extras = ck.merged(cutoff)
     out = acc.summary("tickets")
     out["traceable"] = merge_traces([e.get("trace") for e in extras if e.get("trace")])
     n = out["primary_count"]
+    out["dedupe"] = {"duplicates_skipped": acc.c.get("duplicate_tickets", 0),
+                     "method": "a ticket key seen in an earlier export file of this run is counted once"}
     out["description_or_comment_share"] = round(acc.c["tickets_with_description_or_comment"] / n, 3) if n else None
     factor = (n + acc.c["_rows_not_read"]) / n if n else 1.0
     return finish(out, factor, "first 20,000 rows of each export read" if acc.c["_rows_not_read"] else None)
@@ -815,12 +858,14 @@ def src_mbox(path: Path, ck: Checkpoint, cutoff) -> dict:
         p.suffix.lower() in (".mbox", ".mbx") or p.name == "mbox" or _looks_mbox(p)))
     parser = BytesHeaderParser()
     total_size = read_size = 0
+    seen_ids = set()  # Message-IDs already counted in this run: a message in two mailboxes (or twice in one) counts once
     for box in boxes:
         unit = str(box.relative_to(path) if path.is_dir() else box.name)
         size = box.stat().st_size
         total_size += size
         if ck.has(unit):
             read_size += ck.done[h(unit)]["extra"].get("bytes_read", size)
+            seen_ids.update(ck.done[h(unit)]["extra"].get("ids", []))
             continue
         acc = Acc(cutoff)
         acc.c["mailboxes"] += 1
@@ -852,9 +897,14 @@ def src_mbox(path: Path, ck: Checkpoint, cutoff) -> dict:
                 pass
             bot = bool(re.search(r"no-?reply|mailer-daemon|notifications?@|bounce", sender))
             mid = hdr("Message-ID").strip().lower() or None
+            if mid and h(mid, 16) in seen_ids:
+                acc.c["duplicate_messages"] += 1
+                acc.c["attachments_in_duplicates"] += st["attach"]
+                return
             acc.item(when, person=sender or None, bot=bot, key=mid, kind="messages")
             if mid:
                 ids.append(h(mid, 16))
+                seen_ids.add(h(mid, 16))
             if not bot:
                 acc.chars += st["body_chars"]
             if not hdr("In-Reply-To") and not hdr("References"):
@@ -908,9 +958,13 @@ def src_mbox(path: Path, ck: Checkpoint, cutoff) -> dict:
     out = acc.summary("messages")
     top = dom.most_common(1)[0][1] if dom else 0
     out["senders"] = {"distinct_domains": len(dom), "top_domain_share": round(top / sum(dom.values()), 3) if dom else None}
-    out["dedupe"] = {"messages_with_id": raw, "unique_message_ids": len(seen),
-                     "overlap_share": round(1 - len(seen) / raw, 3) if raw else None}
-    out["counts"]["unique_messages"] = len(seen) + (out["primary_count"] - raw)
+    dups = acc.c.get("duplicate_messages", 0)
+    out["dedupe"] = {"raw_messages": out["primary_count"] + dups, "duplicates_skipped": dups,
+                     "unique_message_ids": len(seen),
+                     "overlap_share": round(dups / (out["primary_count"] + dups), 3) if out["primary_count"] + dups else None,
+                     "method": "the headline counts each Message-ID once across every mailbox; messages without one are all counted"}
+    out["counts"]["unique_messages"] = out["primary_count"]
+    out["counts"]["raw_messages"] = out["primary_count"] + dups
     factor = total_size / read_size if read_size else 1.0
     return finish(out, factor, f"first {OPTS.sample_bytes // 2**20} MB of each mailbox read" if factor > 1.01 else None)
 
@@ -1049,7 +1103,16 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
         f = io.TextIOWrapper(stream, encoding=sql_encoding(d), errors="replace")
         insert_tb = None  # an INSERT whose tuples continue on the following lines
         t0 = time.time()
-        for n, line in enumerate(f):
+        lines_iter = enumerate(f)
+        while True:
+            try:
+                n, line = next(lines_iter)
+            except StopIteration:
+                break
+            except (EOFError, OSError, zlib.error) as e_:  # a truncated or damaged .gz: keep what was read
+                acc.c["truncated_dumps"] += 1
+                log(f"sql: dump ended early ({type(e_).__name__}); rows read so far are kept and labelled estimated")
+                break
             if OPTS.simple and n % 1000 == 0 and raw.tell() > OPTS.sample_bytes:
                 break
             if copy_table is not None:
@@ -1109,7 +1172,10 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
                     tables.setdefault(copy_table, _tnew(m.group(1)))
             if n % 500_000 == 0 and n:
                 log(f"sql: {n:,} lines read ({time.time() - t0:.0f}s)")
-        read = raw.tell() or size
+        try:
+            read = raw.tell() or size
+        except (OSError, ValueError):
+            read = size
         raw.close()
         read_size += read
         acc.c["databases"] += max(1, len(dbs))
@@ -1134,6 +1200,9 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
     out["fingerprints"]["table_keys"] = sorted({k for e in extras for k in e["table_keys"]})
     out["fingerprints"]["schema_signatures"] = sorted({e["schema_signature"] for e in extras})
     out["note"] = "A row's date is the first date-like value in it, so dates are year-granular approximations."
+    if acc.c["truncated_dumps"]:
+        out["partial_reason"] = (f"{acc.c['truncated_dumps']} dump file(s) ended early (truncated or damaged): "
+                                 "rows up to the break are counted, so totals are a floor")
     factor = total_size / read_size if read_size else 1.0
     return finish(out, factor, f"first {OPTS.sample_bytes // 2**20} MB of each dump read; table count is a floor"
                   if factor > 1.01 else None, keep=("tables", "tables_with_rows", "databases", "dump_files", "dump_bytes"))
@@ -1142,7 +1211,7 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
 def src_bigquery(path: Path, ck: Checkpoint, cutoff) -> dict:
     t = Tree(path)
     acc = Acc(cutoff)
-    datasets, projects = set(), set()
+    datasets, projects, seen_tables = set(), set(), set()
     shards, shard_days = Counter(), {}
     for f, _ in t.files():
         low = f.lower()
@@ -1170,6 +1239,11 @@ def src_bigquery(path: Path, ck: Checkpoint, cutoff) -> dict:
             name = ref.get("tableId") or r.get("table_name") or r.get("table_id") or r.get("tableId")
             if not name:
                 continue
+            tkey = f"{pj}.{ds}.{name}#{r.get('partition_id') or ''}"
+            if tkey in seen_tables:  # the same table (or partition) in two overlapping metadata exports
+                acc.c["duplicate_table_entries"] += 1
+                continue
+            seen_tables.add(tkey)
             datasets.add(h(f"{pj}.{ds}"))
             if pj:
                 projects.add(h(pj))
@@ -1391,6 +1465,8 @@ def source_labels(doc: dict) -> dict:
     est = bool(doc.get("estimate"))
     sample = doc.get("sample_note") or "simple mode: a sample of the export, scaled by size"
     base = lab("estimated", sample) if est else lab("verified", scope=f"this {src} export only")
+    if doc.get("partial_reason"):
+        base = lab("estimated", doc["partial_reason"])
     dates = base
     if src == "sql":
         dates = lab("estimated", "a row's date is the first date-like value in it (year-granular)")
@@ -1543,11 +1619,16 @@ def category_status(docs: list, status: dict) -> dict:
         if k in cs:
             new = best(cs[k]["status"], st)
             if new != cs[k]["status"]:
+                if new == "inspected":
+                    cs[k]["_owner_only"] = True
                 cs[k].update(status=new, evidence={"exists_inaccessible": "exists, not accessible to this run",
                                                    "self_reported": "reported by the owner",
                                                    "confirmed_not_used": "owner confirmed it is not used"}.get(new, cs[k]["evidence"]))
     for v in cs.values():
-        v["label"] = STATUS_LABEL[v["status"]]
+        # "inspected" earns verified only when this run measured it; an owner saying so stays self_reported
+        v["label"] = "self_reported" if v.pop("_owner_only", False) else STATUS_LABEL[v["status"]]
+        if v["label"] == "self_reported" and v["status"] == "inspected":
+            v["evidence"] = "reported by the owner as inspected; not measured by this run"
     return cs
 
 
@@ -1558,9 +1639,10 @@ def connectors_block(docs: list, status: dict, tools: dict) -> dict:
     reported = {k.lower(): v for k, v in (status.get("connectors") or {}).items()}
     for group, names in tools.get("connector_prompts", {}).items():
         for n in names:
-            st = "inspected" if n.lower() in tagged else "unknown"
-            st = best(st, reported.get(n.lower(), "unknown"))
-            out[n] = {"group": group, "status": st, "label": STATUS_LABEL[st]}
+            measured = n.lower() in tagged
+            st = best("inspected" if measured else "unknown", reported.get(n.lower(), "unknown"))
+            label = "self_reported" if st == "inspected" and not measured else STATUS_LABEL[st]
+            out[n] = {"group": group, "status": st, "label": label}
     return out
 
 
@@ -1692,8 +1774,11 @@ def render(docs: list, cutoff: str, dream: dict | None = None, cats: dict | None
             lines += [f"Tickets with a real description or comment: {fmt(d['description_or_comment_share'])}.", ""]
         if d.get("dedupe"):
             dd = d["dedupe"]
-            lines += [f"Unique messages after Message-ID dedupe: {fmt(d['counts'].get('unique_messages'))} "
-                      f"(overlap {fmt(dd['overlap_share'])} across mailboxes).", ""]
+            if d.get("source") == "mbox":
+                lines += [f"Each message counted once (by Message-ID): {fmt(d['counts'].get('unique_messages'))} unique of "
+                          f"{fmt(dd.get('raw_messages'))} raw (overlap {fmt(dd.get('overlap_share'))} across mailboxes).", ""]
+            elif dd.get("duplicates_skipped"):
+                lines += [f"Duplicates across overlapping exports counted once: {fmt(dd['duplicates_skipped'])} skipped.", ""]
         if d["by_year"]:
             lines += ["| year | items |", "|---|---|"] + [f"| {y} | {fmt(n)} |" for y, n in d["by_year"].items()] + [""]
         if d.get("by_family"):
@@ -1752,6 +1837,10 @@ def privacy_scan(doc) -> list:
         elif isinstance(o, str):
             if p.endswith(".label") and o in LABELS:
                 continue
+            if p.endswith(".label") or re.search(r"\.tags\[\d+\]$", p):
+                if names.label_problems(o):
+                    bad.append(f"{p} ({', '.join(names.label_problems(o))})")
+                    continue
             if p.endswith(".note") and not (SECRET_RX.search(o) or EMAIL_RX.search(o)):
                 continue
             if EMAIL_RX.search(o) or ABS_PATH_RX.search(o) or SECRET_RX.search(o):
@@ -1788,6 +1877,17 @@ def main(argv=None) -> int:
     cutoff = dt.datetime.strptime(a.cutoff, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
     OPTS.cutoff_early = dt.datetime.strptime(a.cutoff_early, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
     OPTS.link_salt = a.link_salt
+    salt_kind = "studio" if a.link_salt else None
+    if not a.link_salt and a.source not in ("status", "report"):
+        # no shared salt: a random salt kept in this output folder, so hashed keys can't be guessed from a word list.
+        # They then link only within this folder, not to measure-code.
+        sp = out / ".state" / "run-local-link-salt"
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        if not sp.exists():
+            atomic_write(sp, hashlib.sha256(os.urandom(32)).hexdigest())
+        OPTS.link_salt = sp.read_text("utf-8").strip()
+        salt_kind = "none_run_local"
+    OPTS.salt_kind = salt_kind
     OPTS.source = a.source
     try:
         flags = parse_flags(a.flag)
@@ -1828,14 +1928,15 @@ def main(argv=None) -> int:
     if a.path is None or not a.path.exists():
         ap.error("path does not exist")
     label = a.label or a.source
-    ck_key = "|".join([input_fingerprint(a.path.expanduser()), a.cutoff, a.cutoff_early, h(a.link_salt, 12),
+    ck_key = "|".join([input_fingerprint(a.path.expanduser()), a.cutoff, a.cutoff_early, h(OPTS.link_salt, 12),
                        str(a.sample_files), str(a.sample_mb), VERSION])
     ck = Checkpoint(out, a.source, label, a.force, a.mode, ck_key)
     t0 = time.time()
     result = SOURCES[a.source](a.path.expanduser().resolve(), ck, cutoff)
     doc = {"schema": SCHEMA, "kind": "data", "tool": TOOL, "tool_version": VERSION,
            "measured_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-           "source": a.source, "label": label, "tags": a.tag, "cutoff": a.cutoff, "cutoff_early": a.cutoff_early, **result}
+           "source": a.source, "label": label, "tags": a.tag, "cutoff": a.cutoff, "cutoff_early": a.cutoff_early,
+           "link_salt": salt_kind, **result}
     annotate(doc, a.cutoff_early, a.ownership, flags, a.version_history)
     bad = privacy_scan(doc)
     if bad:

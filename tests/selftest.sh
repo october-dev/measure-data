@@ -50,7 +50,8 @@ assert j["primary_count"] == 2 and j["counts"]["type_bug"] == 1 and j["descripti
 assert j["text"]["characters"] > 0
 assert s["clickup--clickup"]["counts"]["subtasks"] == 1
 mb = s["mbox--mbox"]
-assert mb["primary_count"] == 3 and mb["counts"]["unique_messages"] == 2 and mb["counts"]["attachments"] == 1, mb["counts"]
+assert mb["primary_count"] == 2 and mb["counts"]["unique_messages"] == 2 and mb["counts"]["raw_messages"] == 3, mb["counts"]
+assert mb["counts"].get("attachments", 0) + mb["counts"].get("attachments_in_duplicates", 0) == 1, mb["counts"]
 assert s["sql--shop"]["counts"]["rows"] == 2
 assert s["sql--pg"]["counts"]["rows"] == 2 and s["sql--pg"]["pre_cutoff"] == 2
 assert s["bigquery--bigquery"]["sharded_tables"][0]["daily_shards"] == 10 and s["bigquery--bigquery"]["counts"]["projects"] == 0
@@ -166,15 +167,17 @@ assert cn["Supabase"]["status"] == "unknown" and cn["Supabase"]["label"] == "unk
 tr = S["jira"]["traceable"]
 assert tr["by_type"]["bug"] == {"total": 1, "resolved": 1} and tr["by_type"]["story"] == {"total": 1, "resolved": 0}, tr
 lh = lambda k, salt="": hashlib.sha256(f"{salt}|ticket|{k}".encode()).hexdigest()[:16]
-assert tr["resolved_key_hashes"]["bug"] == [lh("AB-1")] and m.link_hash("ticket", "AB-1") == lh("AB-1")
-assert tr["key_salt_used"] is False
+# without --link-salt the keys use a random salt kept in the output folder: not guessable from a word list
+run_salt = (w / "studio/.state/run-local-link-salt").read_text().strip()
+assert tr["resolved_key_hashes"]["bug"] == [lh("AB-1", run_salt)] != [lh("AB-1")] and m.link_hash("ticket", "AB-1") == lh("AB-1")
+assert tr["key_salt_used"] is False and tr["key_salt"] == "none_run_local" and S["jira"]["link_salt"] == "none_run_local"
 sl = json.loads((w / "salted/sources/jira--jira.json").read_text())["traceable"]
 assert sl["key_salt_used"] is True and sl["resolved_key_hashes"]["bug"] == [lh("AB-1", "zqsalt")]
 cu = S["clickup"]["traceable"]
 assert cu["by_type"]["bug"] == {"total": 2, "resolved": 2} and cu["by_type"]["story"]["resolved"] == 0, cu
-assert sorted(cu["resolved_key_hashes"]["bug"]) == sorted([lh("CU-ABC1"), lh("CU-ABC3")]), cu
+assert sorted(cu["resolved_key_hashes"]["bug"]) == sorted([lh("CU-ABC1", run_salt), lh("CU-ABC3", run_salt)]), cu
 gh = S["gh-issues"]["traceable"]
-assert gh["resolved_key_hashes"]["bug"] == [lh("#17")] and gh["by_type"]["other"]["total"] == 1, gh
+assert gh["resolved_key_hashes"]["bug"] == [lh("#17", run_salt)] and gh["by_type"]["other"]["total"] == 1, gh
 assert json.loads((w / "cusimple/sources/clickup--clickup.json").read_text())["traceable"]["label"] == "estimated"
 assert "traceable" not in S["shop"]
 # labels and both cutoffs
@@ -357,8 +360,65 @@ assert multi["counts"]["rows"] == 5, ("one tuple per line", multi["counts"])
 assert u16["counts"]["rows"] == 3, ("utf-16 dump", u16["counts"])
 assert junk["primary_count"] == 0 and junk["labels"]["primary_count"]["label"] == "unknown", junk["labels"]["primary_count"]
 mb = ld("o", "mbox--mail.json")
-assert mb["primary_count"] == 3 and mb["counts"]["unique_messages"] == 2, ("8-bit header read, repeated id once", mb["counts"])
-assert ld("o2", "mbox--mail.json")["primary_count"] == 3, "checkpoint from another export reused"
+assert mb["primary_count"] == 2 and mb["counts"]["raw_messages"] == 3, ("8-bit header read, repeated id once in the headline", mb["counts"])
+assert ld("o2", "mbox--mail.json")["primary_count"] == 2, "checkpoint from another export reused"
 print("selftest: 0.5.0 sql, mbox, checkpoint and privacy fixes OK")
+PYC
+# 0.5.1: round-2 audit fixes
+Y="$WORK/fix051"; mkdir -p "$Y/gz" "$Y/jira" "$Y/bq" "$Y/notion/a" "$Y/notion/b" "$Y/mail"
+"$PY" - "$Y" <<'PYF'
+import gzip, json, sys, pathlib
+y = pathlib.Path(sys.argv[1])
+import os
+body = b"CREATE TABLE t (\n  id int,\n  v text\n);\n" + b"".join(b"INSERT INTO t VALUES (%d,'%s');\n" % (i, os.urandom(200).hex().encode()) for i in range(3000))
+full = gzip.compress(body)
+(y / "gz" / "cut.sql.gz").write_bytes(full[: len(full) // 2])          # a truncated download
+(y / "jira" / "a.csv").write_text("Issue key,Issue Type,Created,Status\nAB-1,Bug,2023-01-01,Done\nAB-2,Task,2023-02-01,Open\n")
+(y / "jira" / "b.csv").write_text("Issue key,Issue Type,Created,Status\nAB-2,Task,2023-02-01,Open\nAB-3,Story,2024-01-01,Open\n")
+t = {"tableReference": {"projectId": "p", "datasetId": "d", "tableId": "events"}, "numRows": "100", "type": "TABLE"}
+(y / "bq" / "one.json").write_text(json.dumps([t])); (y / "bq" / "two.json").write_text(json.dumps([t]))
+pid = "0123456789abcdef0123456789abcdef"
+for sub in ("a", "b"):
+    (y / "notion" / sub / f"Roadmap {pid}.md").write_text("# Roadmap\nCreated: 2022-01-01\n")
+(y / "notion" / "a" / "Other 11111111111111111111111111111111.md").write_text("# Other\n")
+(y / "mail" / "one.mbox").write_bytes(b"From x Mon Jan  1 00:00:00 2024\nFrom: a@example.org\nMessage-ID: <m@x>\nDate: Mon, 1 Jan 2024 10:00:00 +0000\n\nhi\n")
+(y / "mail" / "two.mbox").write_bytes((y / "mail" / "one.mbox").read_bytes())
+PYF
+"$PY" "$M" sql "$Y/gz/cut.sql.gz" --out "$Y/o" --label cut 2>/dev/null
+"$PY" "$M" jira "$Y/jira" --out "$Y/o" 2>/dev/null
+"$PY" "$M" bigquery "$Y/bq" --out "$Y/o" 2>/dev/null
+"$PY" "$M" notion "$Y/notion" --out "$Y/o" 2>/dev/null
+"$PY" "$M" mbox "$Y/mail" --out "$Y/o" 2>/dev/null
+for bad in "src:/home/jane/dump" "https://example.com/export" "owner:Jane Roe" "led by rahul"; do
+  if "$PY" "$M" mbox "$Y/mail" --out "$Y/bad" --tag "$bad" 2>/dev/null; then echo "tag accepted: $bad"; exit 1; fi
+done
+if "$PY" "$M" mbox "$Y/mail" --out "$Y/bad" --label "rahul-mail" 2>/dev/null; then echo "label with a name accepted"; exit 1; fi
+"$PY" "$M" status --out "$Y/o" --category audio=inspected --connector "Mixpanel=inspected" 2>/dev/null
+"$PY" "$M" report --out "$Y/o" --no-dream 2>/dev/null
+"$PY" - "$Y" "$HERE" <<'PYC'
+import json, sys, pathlib, importlib.util
+y, here = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+ld = lambda n: json.loads((y / "o" / "sources" / n).read_text())
+cut = ld("sql--cut.json")
+assert cut["counts"]["truncated_dumps"] == 1 and cut["primary_count"] > 0 and cut["labels"]["primary_count"]["label"] == "estimated", cut["labels"]
+ji = ld("jira--jira.json")
+assert ji["primary_count"] == 3 and ji["dedupe"]["duplicates_skipped"] == 1, (ji["primary_count"], ji.get("dedupe"))
+bq = ld("bigquery--bigquery.json")
+assert bq["counts"]["tables"] == 1 and bq["primary_count"] == 100, bq["counts"]
+no = ld("notion--notion.json")
+assert no["counts"]["pages"] == 2 and no["dedupe"]["duplicates_skipped"] == 1, no["counts"]
+mb = ld("mbox--mbox.json")
+assert mb["primary_count"] == 1 and mb["counts"]["raw_messages"] == 2, mb["counts"]
+b = json.loads((y / "o" / "measure.json").read_text())
+assert b["category_status"]["audio"]["status"] == "inspected" and b["category_status"]["audio"]["label"] == "self_reported"
+assert b["category_status"]["telemetry"]["label"] == "verified", "measured by this run"
+assert b["connectors"]["Mixpanel"]["label"] == "self_reported", b["connectors"]["Mixpanel"]
+assert b["category_status"]["work_tracking"]["label"] == "verified"
+spec = importlib.util.spec_from_file_location("ad", here / "scripts" / "add_dream.py"); ad = importlib.util.module_from_spec(spec); spec.loader.exec_module(ad)
+p = ("The team kept a long record of its work. Jane Roe ran the servers for years. rahul handled the art. "
+     "You can reach them at jane dot roe at studio dot com. It all still runs today.")
+errs = ad.validate(p, "")[0]
+assert any("person" in e for e in errs) and any("spelled-out" in e for e in errs), errs
+print("selftest: 0.5.1 truncated dumps, cross-export dedupe, labels, owner-reported status, dream names OK")
 PYC
 echo "selftest: passed"

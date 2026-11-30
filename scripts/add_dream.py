@@ -27,6 +27,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys as _sys
+from pathlib import Path as _P
+_sys.path.insert(0, str(_P(__file__).resolve().parent))
+import names  # noqa: E402
 import sys
 from pathlib import Path
 
@@ -139,6 +143,9 @@ def validate(text, ground: str, deny=()) -> tuple:
         m = rx.search(scan)
         if m:
             errors.append(f"contains {what} ({m.group(0).strip()[:3]}...): describe it in general terms")
+    nm = [n for n in names.person_names(scan) if n not in NOT_NAMES]
+    if nm:
+        errors.append(f"contains what looks like a person's name ({nm[0][:3]}...): describe roles, never name people")
     for m in ROLE_NAME_RX.finditer(scan):
         if m.group(1) not in NOT_NAMES:
             errors.append(f"contains a person's name ({m.group(1)[:3]}...): describe roles, never name people")
