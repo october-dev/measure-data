@@ -65,13 +65,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import studio_signals  # noqa: E402
 
 TOOL = "measure-data"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA = "october.measure/v1"
 SKETCH_K = 256
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 PHONE_RX = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}(?:[\s.-]\d{2,4})?(?!\d)")
+ABS_PATH_RX = re.compile(r"(^|[\s\"'=(])(~|/(Users|home|Volumes|private|tmp|var|mnt|media|root|opt|srv|data))(/|$)|"
+                         r"(^|[^A-Za-z])[A-Za-z]:[\\/]|\\\\[\w.-]+\\")
+SECRET_RX = re.compile(r"AKIA[0-9A-Z]{16}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}|\bsk-[A-Za-z0-9_-]{16,}|"
+                       r"\bxox[abprs]-[\w-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY|\bAIza[0-9A-Za-z_-]{30,}|\bglpat-[\w-]{20,}")
 DATE_RX = re.compile(r"(19[89]\d|20[0-4]\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])")
 
 
@@ -276,8 +280,10 @@ class Acc:
 class Checkpoint:
     """Remembers finished units (a channel, a file, a folder) and their partial results."""
 
-    def __init__(self, out: Path, source: str, label: str, force: bool, mode: str):
-        self.path = out / ".state" / f"{source}--{safe(label)}--{mode}.jsonl"
+    def __init__(self, out: Path, source: str, label: str, force: bool, mode: str, key: str = ""):
+        # the key covers the input (real path, sizes, modification times) and every option that changes a count, so a
+        # different export, a changed file or another cutoff never reuses old partial results
+        self.path = out / ".state" / f"{source}--{safe(label)}--{mode}--{h(key, 16)}.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if force and self.path.exists():
             self.path.unlink()
@@ -306,6 +312,28 @@ class Checkpoint:
             acc.merge(rec["acc"])
             extras.append(rec["extra"])
         return acc, extras
+
+
+def input_fingerprint(path: Path) -> str:
+    """Real path plus size and modification time of every file under it (stat only, nothing is read)."""
+    path = path.resolve()
+    parts = [str(path)]
+    if path.is_file():
+        st = path.stat()
+        parts.append(f"{st.st_size}:{st.st_mtime_ns}")
+    else:
+        n = total = newest = 0
+        for root, dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    st = os.stat(os.path.join(root, f))
+                except OSError:
+                    continue
+                n += 1
+                total += st.st_size
+                newest = max(newest, st.st_mtime_ns)
+        parts.append(f"{n}:{total}:{newest}")
+    return h("|".join(parts), 32)
 
 
 def safe(s: str) -> str:
@@ -803,29 +831,35 @@ def src_mbox(path: Path, ck: Checkpoint, cutoff) -> dict:
         def flush():
             if not st["header"]:
                 return
-            msg = parser.parsebytes(b"".join(st["header"]))
-            frm = msg.get("From", "") or ""
+            try:
+                msg = parser.parsebytes(b"".join(st["header"]))
+            except Exception:  # a header the parser cannot read: still one message, with nothing known about it
+                acc.item(None, person=None, bot=False, key=None, kind="messages")
+                acc.c["unparsed_headers"] += 1
+                return
+            hdr = lambda k: str(msg.get(k) or "")  # noqa: E731  (8-bit headers come back as Header objects)
+            frm = hdr("From")
             m = EMAIL_RX.search(frm)
             sender = m.group(0).lower() if m else frm.strip().lower()
             if m:
                 domains[h(sender.split("@")[1], 12)] += 1
             when = None
             try:
-                when = parsedate_to_datetime(msg.get("Date")) if msg.get("Date") else None
+                when = parsedate_to_datetime(hdr("Date")) if msg.get("Date") else None
                 if when and when.tzinfo is None:
                     when = when.replace(tzinfo=dt.timezone.utc)
             except (TypeError, ValueError, IndexError):
                 pass
             bot = bool(re.search(r"no-?reply|mailer-daemon|notifications?@|bounce", sender))
-            mid = (msg.get("Message-ID") or "").strip() or None
+            mid = hdr("Message-ID").strip().lower() or None
             acc.item(when, person=sender or None, bot=bot, key=mid, kind="messages")
             if mid:
                 ids.append(h(mid, 16))
             if not bot:
                 acc.chars += st["body_chars"]
-            if not msg.get("In-Reply-To") and not msg.get("References"):
+            if not hdr("In-Reply-To") and not hdr("References"):
                 acc.c["thread_starters"] += 1
-            for lab in (msg.get("X-Gmail-Labels") or "").split(","):
+            for lab in hdr("X-Gmail-Labels").split(","):
                 lab = lab.strip().lower()
                 if lab in GMAIL_SYSTEM:
                     acc.c["label_" + lab] += 1
@@ -864,12 +898,12 @@ def src_mbox(path: Path, ck: Checkpoint, cutoff) -> dict:
             else:
                 flush()
         read_size += read
-        ck.save(unit, acc, {"domains": dict(domains), "ids": sorted(set(ids)), "bytes_read": read})
+        ck.save(unit, acc, {"domains": dict(domains), "ids": sorted(set(ids)), "messages_with_id": len(ids), "bytes_read": read})
     acc, extras = ck.merged(cutoff)
     dom, seen, raw = Counter(), set(), 0
     for e in extras:
         dom.update(e.get("domains", {}))
-        raw += len(e.get("ids", []))
+        raw += e.get("messages_with_id", len(e.get("ids", [])))
         seen.update(e.get("ids", []))
     out = acc.summary("messages")
     top = dom.most_common(1)[0][1] if dom else 0
@@ -929,6 +963,72 @@ def _sql_row(acc: Acc, tb: dict, year) -> None:
     acc.last = e if acc.last is None or e > acc.last else acc.last
 
 
+def sql_encoding(p: Path) -> str:
+    """utf-16 dumps (a BOM, or every other byte zero) and utf-8 with a BOM are read in their own encoding."""
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(4096)
+        if p.name.lower().endswith(".gz"):
+            with gzip.open(p, "rb") as gz:
+                head = gz.read(4096)
+    except (OSError, EOFError):
+        return "utf-8"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if head.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if len(head) >= 8 and head[1::2].count(0) > len(head) // 4:
+        return "utf-16-le"
+    if len(head) >= 8 and head[0::2].count(0) > len(head) // 4:
+        return "utf-16-be"
+    return "utf-8"
+
+
+def one_line_columns(body: str) -> int:
+    """Columns in a one-line CREATE TABLE body: top-level commas, constraints left out."""
+    body = SQL_STR.sub("S", body)
+    parts, depth, cur = [], 0, ""
+    for ch in body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return sum(1 for x in parts if x.strip() and not re.match(r"\s*(PRIMARY|KEY|UNIQUE|CONSTRAINT|INDEX|FOREIGN|FULLTEXT|CHECK)\b", x, re.I))
+
+
+def count_tuples(acc, tb: dict, text: str) -> None:
+    """Count the value tuples in a chunk of an INSERT (one line may hold many tuples, or one tuple of a multi-line INSERT).
+    Strings are masked first; a tuple is a top-level '(' ... ')'."""
+    def mark(s):
+        v = s.group(0)
+        if len(v) >= 102:
+            acc.c["long_text_values"] += 1
+            acc.c["long_text_chars"] += len(v) - 2
+        dm = DATE_RX.search(v) if len(v) < 40 else None
+        return "D" + dm.group(1) if dm else "S"
+
+    masked = SQL_STR.sub(mark, text)
+    depth, start = 0, None
+    for i, ch in enumerate(masked):
+        if ch == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+            if depth == 0 and start is not None:
+                tb["rows"] += 1
+                ym = re.search(r"D(\d{4})", masked[start:i])
+                _sql_row(acc, tb, int(ym.group(1)) if ym else None)
+                start = None
+
+
 def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
     dumps = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file() and p.name.lower().endswith((".sql", ".sql.gz")))
     total_size = read_size = 0
@@ -946,7 +1046,8 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
         cur_db, cur_table, copy_table, create_cols = "_default", None, None, None
         raw = d.open("rb")
         stream = gzip.GzipFile(fileobj=raw) if d.name.lower().endswith(".gz") else raw
-        f = io.TextIOWrapper(stream, encoding="utf-8", errors="replace")
+        f = io.TextIOWrapper(stream, encoding=sql_encoding(d), errors="replace")
+        insert_tb = None  # an INSERT whose tuples continue on the following lines
         t0 = time.time()
         for n, line in enumerate(f):
             if OPTS.simple and n % 1000 == 0 and raw.tell() > OPTS.sample_bytes:
@@ -963,6 +1064,13 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
                         acc.c["long_text_values"] += 1
                         acc.c["long_text_chars"] += len(fld)
                 continue
+            if insert_tb is not None:
+                if line.lstrip().startswith(("(", ",")) or (line.strip() and not re.match(r"\s*[A-Za-z]", line)):
+                    count_tuples(acc, insert_tb, line)
+                    if line.rstrip().endswith(";"):
+                        insert_tb = None
+                    continue
+                insert_tb = None
             if create_cols is not None:
                 if line.lstrip().startswith(")"):
                     tables[cur_table]["cols"] = create_cols
@@ -980,26 +1088,20 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
                 if m:
                     cur_table = _tkey(cur_db, m.group(1))
                     tables.setdefault(cur_table, _tnew(m.group(1)))
-                    create_cols = 0
+                    body = line[line.find("(") + 1:] if "(" in line else ""
+                    if body and line.rstrip().rstrip(";").rstrip().endswith(")"):  # the whole definition on one line
+                        tables[cur_table]["cols"] = one_line_columns(body.rstrip().rstrip(";").rstrip()[:-1])
+                    else:
+                        create_cols = 0
             elif up.startswith(("INSERT INTO", "REPLACE INTO", "INSERT IGNORE")):
                 m = re.search(r"INTO\s+([`\"\w.$-]+)", line, re.I)
                 if not m:
                     continue
                 tb = tables.setdefault(_tkey(cur_db, m.group(1)), _tnew(m.group(1)))
-                values = line[line.upper().find("VALUES") + 6:] if "VALUES" in line.upper() else line
-
-                def mark(s):
-                    v = s.group(0)
-                    if len(v) >= 102:
-                        acc.c["long_text_values"] += 1
-                        acc.c["long_text_chars"] += len(v) - 2
-                    dm = DATE_RX.search(v) if len(v) < 40 else None
-                    return "D" + dm.group(1) if dm else "S"
-
-                for tup in SQL_STR.sub(mark, values).split("),("):
-                    tb["rows"] += 1
-                    ym = re.search(r"D(\d{4})", tup)
-                    _sql_row(acc, tb, int(ym.group(1)) if ym else None)
+                vi = re.search(r"\bVALUES?\b", line, re.I)
+                count_tuples(acc, tb, line[vi.end():] if vi else "")
+                if not line.rstrip().endswith(";"):
+                    insert_tb = tb
             elif up.startswith("COPY "):
                 m = re.match(r"COPY\s+([\w.\"$-]+)", line, re.I)
                 if m:
@@ -1014,10 +1116,11 @@ def src_sql(path: Path, ck: Checkpoint, cutoff) -> dict:
         acc.c["tables"] += len(tables)
         acc.c["tables_with_rows"] += sum(1 for tb in tables.values() if tb["rows"])
         acc.c["rows"] += sum(tb["rows"] for tb in tables.values())
-        sig = sorted(f"{h(k, 10)}:{tb['cols']}" for k, tb in tables.items())
+        tk = lambda k, n: link_hash("table", k, OPTS.link_salt)[:n]  # noqa: E731  (salted with --link-salt)
+        sig = sorted(f"{tk(k, 10)}:{tb['cols']}" for k, tb in tables.items())
         top = sorted(tables.values(), key=lambda tb: -tb["rows"])[:25]
-        extra = {"schema_signature": h("|".join(sig), 24), "table_keys": sorted(h(k, 12) for k in tables),
-                 "row_vector": sorted([h(k, 12), tb["rows"]] for k, tb in tables.items()), "bytes_read": read,
+        extra = {"schema_signature": h("|".join(sig), 24), "table_keys": sorted(tk(k, 12) for k in tables),
+                 "row_vector": sorted([tk(k, 12), tb["rows"]] for k, tb in tables.items()), "bytes_read": read,
                  "top_tables": [{"rank": i + 1, "category": tb["category"], "rows": tb["rows"], "columns": tb["cols"],
                                  "dated_rows": tb["dated"], "first_year": tb["y0"], "last_year": tb["y1"]}
                                 for i, tb in enumerate(top)]}
@@ -1296,6 +1399,9 @@ def source_labels(doc: dict) -> dict:
     people = dict(base)
     if est:
         people = lab("estimated", "people seen in a sample; a floor")
+    size = max([(doc.get("counts") or {}).get(k) or 0 for k in SIZE_KEYS] + [0])
+    if not doc.get("primary_count") and size > 0:  # bytes were there but nothing was parsed: a parse failure, not a zero
+        base = lab("unknown", f"{size:,} bytes read but no {doc.get('primary_unit') or 'records'} recognised; check the format")
     out = {"primary_count": base, "human_count": base if doc.get("human_count") is not None else lab("unknown"),
            "people.distinct": people if (doc.get("people") or {}).get("distinct") is not None else lab("unknown"),
            "people.peak_active_in_a_month": people if (doc.get("people") or {}).get("peak_active_in_a_month") is not None else lab("unknown"),
@@ -1643,8 +1749,12 @@ def privacy_scan(doc) -> list:
             stack.extend((f"{p}.{k}", v) for k, v in o.items())
         elif isinstance(o, list):
             stack.extend((f"{p}[{i}]", v) for i, v in enumerate(o))
-        elif isinstance(o, str) and not p.endswith((".label", ".note")):
-            if EMAIL_RX.search(o) or re.search(r"(^|\s)/(Users|home|Volumes|private|tmp|var)/|[A-Za-z]:\\", o):
+        elif isinstance(o, str):
+            if p.endswith(".label") and o in LABELS:
+                continue
+            if p.endswith(".note") and not (SECRET_RX.search(o) or EMAIL_RX.search(o)):
+                continue
+            if EMAIL_RX.search(o) or ABS_PATH_RX.search(o) or SECRET_RX.search(o):
                 bad.append(p)
     return bad
 
@@ -1718,7 +1828,9 @@ def main(argv=None) -> int:
     if a.path is None or not a.path.exists():
         ap.error("path does not exist")
     label = a.label or a.source
-    ck = Checkpoint(out, a.source, label, a.force, a.mode)
+    ck_key = "|".join([input_fingerprint(a.path.expanduser()), a.cutoff, a.cutoff_early, h(a.link_salt, 12),
+                       str(a.sample_files), str(a.sample_mb), VERSION])
+    ck = Checkpoint(out, a.source, label, a.force, a.mode, ck_key)
     t0 = time.time()
     result = SOURCES[a.source](a.path.expanduser().resolve(), ck, cutoff)
     doc = {"schema": SCHEMA, "kind": "data", "tool": TOOL, "tool_version": VERSION,

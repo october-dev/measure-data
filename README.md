@@ -107,7 +107,7 @@ python3 $SKILL/scripts/add_dream.py draft.txt --out ./measure-out/data
 
 ## Resuming
 
-Every source checkpoints finished units (a channel, a mailbox, a dump, a top-level folder) in `.state/`. Re-run the same command to continue, or pass `--force` to start over.
+Every source checkpoints finished units (a channel, a mailbox, a dump, a top-level folder) in `.state/`. Re-run the same command to continue, or pass `--force` to start over. Checkpoints are keyed on the input (its real path, file sizes and modification times) and on every option that changes a count (cutoffs, link salt, sample size), so pointing the same label at a different or changed export starts fresh.
 
 ## Test
 

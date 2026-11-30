@@ -90,6 +90,9 @@ refuse name "Slack holds 4 messages. Zq Founder wrote most of them. It is comple
 refuse path "Slack holds 4 messages. The export sits in /home/someone/exports today. It is complete. It is real."
 refuse file-name "Slack holds 4 messages. The shop lives in shop.sql.gz now. It is complete. It is real."
 refuse invented-number "Slack holds 4 messages. The game had 3,000,000 daily players. It is complete. It is real."
+refuse spelled-email "Slack holds 4 messages. Write to jane at studio dot com for more. It is complete. It is real."
+refuse initial-name "Slack holds 4 messages. J. Roe wrote most of them. It is complete. It is real."
+refuse role-name "Slack holds 4 messages. The lead artist Jane Roe drew every screen. It is complete. It is real."
 "$PY" "$M" report --out "$WORK/simple" --no-dream 2>/dev/null
 cp -R "$WORK/full" "$WORK/declined" && "$PY" "$D" --no-dream --out "$WORK/declined" >/dev/null 2>&1
 "$PY" "$D" "$HERE/examples/dream.txt" --out "$HERE/examples" --check 2>/dev/null
@@ -317,4 +320,45 @@ assert set(scm["by_category"].values()) | set(scm["by_tool"].values()) <= set(m.
 print("connectors and studio category map OK")
 print("selftest: domains OK (%d tools with web domains, %d with mail sender domains)" % (nd, nm))
 EOF
+
+# 0.5.0: audit fixes. SQL formats, mbox edge cases, checkpoints keyed on the input, privacy of label and tags.
+X="$WORK/fix05"; mkdir -p "$X/a" "$X/b"
+printf 'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, created TEXT);\nINSERT INTO "users" VALUES(1,'"'"'a'"'"','"'"'2021-03-04'"'"');\nINSERT INTO "users" VALUES(2,'"'"'b'"'"','"'"'2023-05-06'"'"');\nINSERT INTO "users" VALUES(3,'"'"'c (x)'"'"','"'"'2025-02-01'"'"');\n' > "$X/lite.sql"
+printf 'CREATE TABLE `t` (\n  `id` int,\n  `v` text\n);\nINSERT INTO `t` VALUES\n(1,'"'"'x'"'"'),\n(2,'"'"'y'"'"'),\n(3,'"'"'z'"'"');\nINSERT INTO `t` VALUES (4,'"'"'w'"'"'),(5,'"'"'v'"'"');\n' > "$X/multi.sql"
+"$PY" -c "import sys; open(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read().decode().encode('utf-16'))" "$X/lite.sql" "$X/u16.sql"
+printf 'this is not sql at all\n%.0s' $(seq 1 50) > "$X/junk.sql"
+"$PY" "$M" sql "$X/lite.sql"  --out "$X/o" --label lite
+"$PY" "$M" sql "$X/multi.sql" --out "$X/o" --label multi
+"$PY" "$M" sql "$X/u16.sql"   --out "$X/o" --label u16
+"$PY" "$M" sql "$X/junk.sql"  --out "$X/o" --label junk
+# mbox: an 8-bit From header and the same Message-ID twice
+"$PY" - "$X/a/box.mbox" <<'PYM'
+import sys
+m = (b"From x Mon Jan  1 00:00:00 2024\nFrom: J\xf6rg <j@example.org>\nDate: Mon, 1 Jan 2024 10:00:00 +0000\nMessage-ID: <one@x>\n\nhello\n\n"
+     b"From x Mon Jan  1 00:00:00 2024\nFrom: a@example.org\nDate: Mon, 1 Jan 2024 11:00:00 +0000\nMessage-ID: <one@x>\n\nhello again\n\n"
+     b"From x Mon Jan  1 00:00:00 2024\nFrom: b@example.org\nDate: Tue, 2 Jan 2024 11:00:00 +0000\nMessage-ID: <two@x>\n\nthird\n\n")
+open(sys.argv[1], "wb").write(m)
+PYM
+"$PY" "$M" mbox "$X/a" --out "$X/o" --label mail
+# the same label pointed at a different export must not reuse the first one's checkpoint
+cp "$X/a/box.mbox" "$X/b/box.mbox"; cat "$X/a/box.mbox" >> "$X/b/box.mbox"
+"$PY" "$M" mbox "$X/b" --out "$X/o2" --label mail
+"$PY" "$M" mbox "$X/a" --out "$X/o2" --label mail
+if "$PY" "$M" mbox "$X/a" --out "$X/o3" --label "j@example.org" 2>/dev/null; then echo "label with an email was accepted"; exit 1; fi
+if "$PY" "$M" mbox "$X/a" --out "$X/o3" --tag 'C:\Users\someone\mail' 2>/dev/null; then echo "tag with a Windows path was accepted"; exit 1; fi
+if "$PY" "$M" mbox "$X/a" --out "$X/o3" --tag "key:AKIAABCDEFGHIJKLMNOP" 2>/dev/null; then echo "tag with a key was accepted"; exit 1; fi
+"$PY" - "$X" <<'PYC'
+import json, sys, pathlib
+x = pathlib.Path(sys.argv[1])
+ld = lambda o, n: json.loads((x / o / "sources" / n).read_text())
+lite, multi, u16, junk = (ld("o", f"sql--{n}.json") for n in ("lite", "multi", "u16", "junk"))
+assert lite["counts"]["rows"] == 3 and lite["pre_cutoff"] == 2, ("one-line CREATE TABLE (sqlite)", lite["counts"])
+assert multi["counts"]["rows"] == 5, ("one tuple per line", multi["counts"])
+assert u16["counts"]["rows"] == 3, ("utf-16 dump", u16["counts"])
+assert junk["primary_count"] == 0 and junk["labels"]["primary_count"]["label"] == "unknown", junk["labels"]["primary_count"]
+mb = ld("o", "mbox--mail.json")
+assert mb["primary_count"] == 3 and mb["counts"]["unique_messages"] == 2, ("8-bit header read, repeated id once", mb["counts"])
+assert ld("o2", "mbox--mail.json")["primary_count"] == 3, "checkpoint from another export reused"
+print("selftest: 0.5.0 sql, mbox, checkpoint and privacy fixes OK")
+PYC
 echo "selftest: passed"

@@ -56,6 +56,13 @@ SECRET_RX = re.compile(r"AKIA[0-9A-Z]{16}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bsk-[A-Z
                        r"-----BEGIN|\b[A-Fa-f0-9]{32,}\b|\b[A-Za-z0-9+/_=-]{40,}\b|(?i:\b(?:password|passwd|api[_ -]?key|"
                        r"secret[_ -]?key|access[_ -]?token|private[_ -]?key|bearer)\b\s*[:=])")
 HONORIFIC_RX = re.compile(r"\b(?:Mr|Mrs|Ms|Mx|Dr|Prof|Sir|Dame)\.?\s+[A-Z][a-z]+")
+SPELLED_EMAIL_RX = re.compile(r"(?i)\b[\w.+-]+\s*[\[(]?\s*(?:at|@)\s*[\])]?\s*[\w-]+\s*[\[(]?\s*(?:dot|\.)\s*[\])]?\s*"
+                              r"(?:com|net|org|io|dev|in|co|ai|me|gg|app|uk|de)\b")
+INITIAL_NAME_RX = re.compile(r"(?<![\w.])[A-Z]\.\s?[A-Z][a-z]{2,}\b")
+ROLE_NAME_RX = re.compile(r"(?:\b(?:by|from|with|thanks to|led by|founder|co-founder|artist|designer|developer|engineer|"
+                          r"programmer|animator|lead|director|producer|CEO|CTO)\s+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b")
+NOT_NAMES = {"Unreal Engine", "Unity Asset Store", "Asset Store", "Google Play", "App Store", "Substance Painter",
+             "Adobe Photoshop", "Blender Foundation", "Cocos Creator", "Play Console", "Visual Studio"}
 TECH_NAMES = re.compile(r"(?i)\b(?:node|vue|next|nuxt|three|d3|express|react|angular|ember|chart|p5|babylon|phaser|pixi|socket)"
                         r"\.(?:js|io)\b|\basp\.net\b")
 NUMBER_RX = re.compile(r"(?<![\w.])(\d[\d,]*(?:\.\d+)?)([A-Za-z%]*)")
@@ -127,10 +134,15 @@ def validate(text, ground: str, deny=()) -> tuple:
     scan = TECH_NAMES.sub("tech", text)
     for rx, what in ((EMAIL_RX, "an email address"), (URL_RX, "a URL or web address"), (HANDLE_RX, "an @handle"),
                      (PATH_RX, "a file path"), (FILE_RX, "a file name"), (DOTFILE_RX, "a credential or config file name"),
-                     (SECRET_RX, "something that looks like a secret or token"), (HONORIFIC_RX, "a person's name")):
+                     (SECRET_RX, "something that looks like a secret or token"), (HONORIFIC_RX, "a person's name"),
+                     (SPELLED_EMAIL_RX, "a spelled-out email address"), (INITIAL_NAME_RX, "a person's name")):
         m = rx.search(scan)
         if m:
             errors.append(f"contains {what} ({m.group(0).strip()[:3]}...): describe it in general terms")
+    for m in ROLE_NAME_RX.finditer(scan):
+        if m.group(1) not in NOT_NAMES:
+            errors.append(f"contains a person's name ({m.group(1)[:3]}...): describe roles, never name people")
+            break
     low = text.lower()
     for d in sorted({str(d).lower().strip() for d in deny if d and len(str(d).strip()) >= 4}):
         if re.search(r"(?<![a-z0-9])" + re.escape(d) + r"(?![a-z0-9])", low):
